@@ -1,0 +1,10 @@
+/target/
+**/*.rs.bk
+
+.volna/
+*.tmp
+*.log
+
+Thumbs.db
+Desktop.ini
+.DS_Store
