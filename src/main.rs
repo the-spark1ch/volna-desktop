@@ -221,7 +221,37 @@ struct AppContext {
     audio: AudioEngine,
     async_tx: mpsc::UnboundedSender<AsyncTask>,
     auth_gen: Arc<AtomicU64>,
-    emit_js: Arc<dyn Fn(Value) + Send + Sync>,
+    proxy: tao::event_loop::EventLoopProxy<UserEvent>,
+}
+
+// Serialize large library responses directly into the script instead of cloning
+// every field into an intermediate JSON tree.
+#[derive(serde::Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+enum LibraryEvent {
+    Likes { tracks: Vec<models::Track> },
+    LikedAlbums { items: Vec<models::AlbumBrief> },
+    LikedArtists { items: Vec<models::ArtistBrief> },
+    Playlists { items: Vec<models::PlaylistBrief> },
+    SearchResults { query: String, results: models::SearchResults },
+    PlaylistDetail { detail: models::PlaylistDetail },
+    AlbumDetail { detail: models::AlbumDetail },
+    ArtistDetail { detail: models::ArtistDetail },
+}
+
+fn ipc_script(payload: impl serde::Serialize) -> Option<String> {
+    let mut script = b"window.__volnaReceive&&window.__volnaReceive(".to_vec();
+    serde_json::to_writer(&mut script, &payload).ok()?;
+    script.extend_from_slice(b");");
+    String::from_utf8(script).ok()
+}
+
+impl AppContext {
+    fn emit_js(&self, payload: impl serde::Serialize) {
+        if let Some(script) = ipc_script(payload) {
+            let _ = self.proxy.send_event(UserEvent::Js(script));
+        }
+    }
 }
 
 enum AsyncTask {
@@ -233,7 +263,7 @@ enum AsyncTask {
     LoadWave {
         last_track_id: Option<String>,
         append: bool,
-        auto_play_next: bool,
+        request_id: u64,
     },
     UpdateWaveSettings(WaveSettings),
     WaveFeedback {
@@ -276,7 +306,9 @@ enum AsyncTask {
         track_id: String,
         like: bool,
     },
+    CancelPlayback,
     PlayTrack {
+        generation: u64,
         track_id: String,
         duration_ms: u64,
     },
@@ -317,6 +349,7 @@ fn main() -> wry::Result<()> {
         .pool_idle_timeout(Duration::from_secs(20))
         .tcp_nodelay(true)
         .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(20))
         .user_agent("Volna/0.1")
         .build()
         .expect("build stream http client");
@@ -340,17 +373,14 @@ fn main() -> wry::Result<()> {
         .expect("create window");
 
     #[cfg(windows)]
-    apply_win11_dark_frame(window.hwnd() as isize);
+    apply_win11_dark_frame(window.hwnd());
 
     let emit_proxy = proxy.clone();
-    let emit_js: Arc<dyn Fn(Value) + Send + Sync> = Arc::new(move |val: Value| {
-        if let Ok(json_str) = serde_json::to_string(&val) {
-            let script = format!("window.__volnaReceive&&window.__volnaReceive({json_str});");
+    let audio_emit = move |val: Value| {
+        if let Some(script) = ipc_script(val) {
             let _ = emit_proxy.send_event(UserEvent::Js(script));
         }
-    });
-
-    let audio_emit = emit_js.clone();
+    };
     let audio_raw_proxy = proxy.clone();
     let initial_eq = eq_preset_to_u8(initial_settings.eq_preset);
     let audio = AudioEngine::new(
@@ -418,7 +448,7 @@ fn main() -> wry::Result<()> {
         audio,
         async_tx: async_tx.clone(),
         auth_gen: Arc::new(AtomicU64::new(0)),
-        emit_js,
+        proxy: proxy.clone(),
     });
 
     let rt_ctx = ctx.clone();
@@ -501,7 +531,7 @@ fn main() -> wry::Result<()> {
                 .status(StatusCode::OK)
                 .header("Content-Type", mime)
                 .header("Cache-Control", cache)
-                .body(bytes.to_vec())
+                .body(bytes)
                 .unwrap();
             responder.respond(resp);
         })
@@ -531,10 +561,28 @@ fn main() -> wry::Result<()> {
     }));
 
     let mut is_muted = false;
-    let loop_ctx = ctx.clone();
+    let loop_ctx = ctx;
+    let mut ui_visible = true;
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
+        let mut set_ui_visible = |visible: bool| {
+            if ui_visible == visible {
+                return;
+            }
+            ui_visible = visible;
+            loop_ctx.audio.set_ui_visible(visible);
+            #[cfg(windows)]
+            let _ = webview.set_memory_usage_level(if visible {
+                MemoryUsageLevel::Normal
+            } else {
+                MemoryUsageLevel::Low
+            });
+            let _ = webview.evaluate_script(&format!(
+                "window.__volnaReceive&&window.__volnaReceive({{event:'window_hidden',hidden:{}}});",
+                !visible
+            ));
+        };
         match event {
             Event::NewEvents(StartCause::Init) => {}
             Event::UserEvent(ev) => match ev {
@@ -550,26 +598,15 @@ fn main() -> wry::Result<()> {
                     window.set_visible(true);
                     window.set_minimized(false);
                     window.set_focus();
-                    loop_ctx.audio.set_ui_visible(true);
-                    #[cfg(windows)]
-                    let _ = webview.set_memory_usage_level(MemoryUsageLevel::Normal);
-                    let _ = webview.evaluate_script(
-                        "window.__volnaReceive&&window.__volnaReceive({event:'window_hidden',hidden:false});",
-                    );
+                    set_ui_visible(true);
                 }
                 UserEvent::WinClose => {
                     let min_to_tray = loop_ctx.storage.lock().unwrap().settings().minimize_to_tray;
                     if min_to_tray && tray_handles.is_some() {
                         window.set_visible(false);
-                        loop_ctx.audio.set_ui_visible(false);
-                        let _ = webview.evaluate_script(
-                            "window.__volnaReceive&&window.__volnaReceive({event:'window_hidden',hidden:true});",
-                        );
+                        set_ui_visible(false);
                         #[cfg(windows)]
-                        {
-                            let _ = webview.set_memory_usage_level(MemoryUsageLevel::Low);
-                            trim_process_tree_working_set();
-                        }
+                        trim_process_tree_working_set();
                     } else {
                         loop_ctx.audio.stop();
                         tray_handles.take();
@@ -602,15 +639,7 @@ fn main() -> wry::Result<()> {
                         return;
                     };
                     if id == th.show_id {
-                        window.set_visible(true);
-                        window.set_minimized(false);
-                        window.set_focus();
-                        loop_ctx.audio.set_ui_visible(true);
-                        #[cfg(windows)]
-                        let _ = webview.set_memory_usage_level(MemoryUsageLevel::Normal);
-                        let _ = webview.evaluate_script(
-                            "window.__volnaReceive&&window.__volnaReceive({event:'window_hidden',hidden:false});",
-                        );
+                        let _ = proxy.send_event(UserEvent::WinShow);
                     } else if id == th.quit_id {
                         loop_ctx.audio.stop();
                         tray_handles.take();
@@ -676,23 +705,14 @@ fn main() -> wry::Result<()> {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
-                let min_to_tray = loop_ctx.storage.lock().unwrap().settings().minimize_to_tray;
-                if min_to_tray && tray_handles.is_some() {
-                    window.set_visible(false);
-                    loop_ctx.audio.set_ui_visible(false);
-                    let _ = webview.evaluate_script(
-                        "window.__volnaReceive&&window.__volnaReceive({event:'window_hidden',hidden:true});",
-                    );
-                    #[cfg(windows)]
-                    {
-                        let _ = webview.set_memory_usage_level(MemoryUsageLevel::Low);
-                        trim_process_tree_working_set();
-                    }
-                } else {
-                    loop_ctx.audio.stop();
-                    tray_handles.take();
-                    *control_flow = ControlFlow::Exit;
-                }
+                let _ = proxy.send_event(UserEvent::WinClose);
+            }
+            Event::WindowEvent {
+                event: WindowEvent::Resized(_) | WindowEvent::Focused(true),
+                ..
+            } => {
+                // Includes taskbar minimization and a second instance restoring our window.
+                set_ui_visible(window.is_visible() && !window.is_minimized());
             }
             _ => {}
         }
@@ -770,10 +790,11 @@ fn handle_ipc(body: &str, ctx: &Arc<AppContext>, proxy: &tao::event_loop::EventL
         "logout" => {
             ctx.auth_gen.fetch_add(1, Ordering::SeqCst);
             ctx.audio.stop();
+            let _ = ctx.async_tx.send(AsyncTask::CancelPlayback);
             ctx.api.set_token(None);
             ctx.covers.clear();
             ctx.storage.lock().unwrap().clear_token();
-            (ctx.emit_js)(json!({ "event": "logged_out" }));
+            ctx.emit_js(json!({ "event": "logged_out" }));
         }
         "load_likes" => {
             let _ = ctx.async_tx.send(AsyncTask::LoadLikes);
@@ -791,14 +812,11 @@ fn handle_ipc(body: &str, ctx: &Arc<AppContext>, proxy: &tao::event_loop::EventL
                 .filter(|s| !s.is_empty())
                 .map(String::from);
             let append = v.get("append").and_then(|x| x.as_bool()).unwrap_or(false);
-            let auto_play_next = v
-                .get("autoPlayNext")
-                .and_then(|x| x.as_bool())
-                .unwrap_or(false);
+            let request_id = v.get("requestId").and_then(Value::as_u64).unwrap_or_default();
             let _ = ctx.async_tx.send(AsyncTask::LoadWave {
                 last_track_id,
                 append,
-                auto_play_next,
+                request_id,
             });
         }
         "update_wave_settings" => {
@@ -942,6 +960,7 @@ fn handle_ipc(body: &str, ctx: &Arc<AppContext>, proxy: &tao::event_loop::EventL
             let duration_ms = v.get("durationMs").and_then(|x| x.as_u64()).unwrap_or(0);
             if !track_id.is_empty() {
                 let _ = ctx.async_tx.send(AsyncTask::PlayTrack {
+                    generation: ctx.audio.stop(),
                     track_id,
                     duration_ms,
                 });
@@ -1009,9 +1028,9 @@ fn handle_ipc(body: &str, ctx: &Arc<AppContext>, proxy: &tao::event_loop::EventL
             ctx.audio.set_limiter(def.limiter_enabled);
             ctx.covers.set_limit_mb(def.cover_cache_limit_mb);
             ctx.storage.lock().unwrap().set_settings(def.clone());
-            (ctx.emit_js)(json!({ "event": "settings_updated", "settings": def }));
+            ctx.emit_js(json!({ "event": "settings_updated", "settings": def }));
             emit_memory_stats(ctx);
-            (ctx.emit_js)(json!({ "event": "toast", "message": "Настройки сброшены" }));
+            ctx.emit_js(json!({ "event": "toast", "message": "Настройки сброшены" }));
         }
         "load_lyrics" => {
             let track_id = v
@@ -1033,7 +1052,7 @@ fn handle_ipc(body: &str, ctx: &Arc<AppContext>, proxy: &tao::event_loop::EventL
         "clear_cover_cache" => {
             ctx.covers.clear();
             emit_memory_stats(ctx);
-            (ctx.emit_js)(json!({ "event": "toast", "message": "Кэш обложек очищен" }));
+            ctx.emit_js(json!({ "event": "toast", "message": "Кэш обложек очищен" }));
         }
         _ => {}
     }
@@ -1054,7 +1073,7 @@ fn emit_memory_stats(ctx: &AppContext) {
         cover_cache_kb: kb,
         cover_cache_count: count,
     };
-    (ctx.emit_js)(json!({
+    ctx.emit_js(json!({
         "event": "memory_stats",
         "processMb": stats.process_mb,
         "coverCacheKb": stats.cover_cache_kb,
@@ -1063,7 +1082,27 @@ fn emit_memory_stats(ctx: &AppContext) {
 }
 
 async fn async_worker(mut rx: mpsc::UnboundedReceiver<AsyncTask>, ctx: Arc<AppContext>) {
+    let mut download: Option<(tokio::task::JoinHandle<()>, ProgressiveStream)> = None;
+    let mut search: Option<tokio::task::JoinHandle<()>> = None;
+    let mut lyrics: Option<tokio::task::JoinHandle<()>> = None;
     while let Some(task) = rx.recv().await {
+        // Wake a decoder blocked on data even if the HTTP request is still pending.
+        if matches!(task, AsyncTask::PlayTrack { .. } | AsyncTask::CancelPlayback) {
+            if let Some((handle, stream)) = download.take() {
+                handle.abort();
+                stream.cancel();
+            }
+        }
+        if matches!(task, AsyncTask::Search(_) | AsyncTask::CancelPlayback) {
+            if let Some(handle) = search.take() {
+                handle.abort();
+            }
+        }
+        if matches!(task, AsyncTask::LoadLyrics { .. } | AsyncTask::PlayTrack { .. } | AsyncTask::CancelPlayback) {
+            if let Some(handle) = lyrics.take() {
+                handle.abort();
+            }
+        }
         let c = ctx.clone();
         match task {
             AsyncTask::FetchCover { url, responder } => {
@@ -1091,7 +1130,7 @@ async fn async_worker(mut rx: mpsc::UnboundedReceiver<AsyncTask>, ctx: Arc<AppCo
             AsyncTask::Boot => {
                 tokio::spawn(async move {
                     if !c.api.has_token() {
-                        (c.emit_js)(json!({ "event": "init_auth_required" }));
+                        c.emit_js(json!({ "event": "init_auth_required" }));
                         return;
                     }
                     bootstrap_authenticated(&c).await;
@@ -1106,7 +1145,7 @@ async fn async_worker(mut rx: mpsc::UnboundedReceiver<AsyncTask>, ctx: Arc<AppCo
                             if c.auth_gen.load(Ordering::SeqCst) != gen {
                                 return;
                             }
-                            (c.emit_js)(json!({
+                            c.emit_js(json!({
                                 "event": "auth_code",
                                 "userCode": start.user_code,
                                 "verificationUrl": start.verification_url,
@@ -1121,7 +1160,7 @@ async fn async_worker(mut rx: mpsc::UnboundedReceiver<AsyncTask>, ctx: Arc<AppCo
                                     return;
                                 }
                                 if tokio::time::Instant::now() >= deadline {
-                                    (c.emit_js)(json!({
+                                    c.emit_js(json!({
                                         "event": "auth_error",
                                         "message": "Срок действия кода истёк"
                                     }));
@@ -1139,26 +1178,26 @@ async fn async_worker(mut rx: mpsc::UnboundedReceiver<AsyncTask>, ctx: Arc<AppCo
                                         }
                                         c.storage.lock().unwrap().save_token(&token);
                                         c.api.set_token(Some(token));
-                                        (c.emit_js)(json!({ "event": "auth_success" }));
+                                        c.emit_js(json!({ "event": "auth_success" }));
                                         bootstrap_authenticated(&c).await;
                                         return;
                                     }
                                     PollResult::Expired => {
-                                        (c.emit_js)(json!({
+                                        c.emit_js(json!({
                                             "event": "auth_error",
                                             "message": "Срок действия кода истёк"
                                         }));
                                         return;
                                     }
                                     PollResult::Denied => {
-                                        (c.emit_js)(json!({
+                                        c.emit_js(json!({
                                             "event": "auth_error",
                                             "message": "Доступ отклонён"
                                         }));
                                         return;
                                     }
                                     PollResult::Error(msg) => {
-                                        (c.emit_js)(json!({
+                                        c.emit_js(json!({
                                             "event": "auth_error",
                                             "message": msg
                                         }));
@@ -1168,7 +1207,7 @@ async fn async_worker(mut rx: mpsc::UnboundedReceiver<AsyncTask>, ctx: Arc<AppCo
                             }
                         }
                         Err(e) => {
-                            (c.emit_js)(json!({ "event": "auth_error", "message": e }));
+                            c.emit_js(json!({ "event": "auth_error", "message": e }));
                         }
                     }
                 });
@@ -1176,39 +1215,43 @@ async fn async_worker(mut rx: mpsc::UnboundedReceiver<AsyncTask>, ctx: Arc<AppCo
             AsyncTask::LoadLikes => {
                 tokio::spawn(async move {
                     if let Ok(tracks) = c.api.fetch_liked_tracks(300).await {
-                        (c.emit_js)(json!({ "event": "likes", "tracks": tracks }));
+                        c.emit_js(LibraryEvent::Likes { tracks });
                     }
                 });
             }
             AsyncTask::LoadLikedAlbums => {
                 tokio::spawn(async move {
                     if let Ok(items) = c.api.fetch_liked_albums().await {
-                        (c.emit_js)(json!({ "event": "liked_albums", "items": items }));
+                        c.emit_js(LibraryEvent::LikedAlbums { items });
                     }
                 });
             }
             AsyncTask::LoadLikedArtists => {
                 tokio::spawn(async move {
                     if let Ok(items) = c.api.fetch_liked_artists().await {
-                        (c.emit_js)(json!({ "event": "liked_artists", "items": items }));
+                        c.emit_js(LibraryEvent::LikedArtists { items });
                     }
                 });
             }
             AsyncTask::LoadWave {
                 last_track_id,
                 append,
-                auto_play_next,
+                request_id,
             } => {
                 tokio::spawn(async move {
                     match c.api.fetch_wave_tracks(last_track_id.as_deref()).await {
-                        Ok(batch) => (c.emit_js)(json!({
+                        Ok(batch) => c.emit_js(json!({
                             "event": "wave_tracks",
                             "batchId": batch.batch_id,
                             "tracks": batch.tracks,
                             "append": append,
-                            "autoPlayNext": auto_play_next
+                            "requestId": request_id
                         })),
-                        Err(e) => (c.emit_js)(json!({ "event": "toast", "message": e })),
+                        Err(e) => c.emit_js(json!({
+                            "event": "wave_error",
+                            "message": e,
+                            "requestId": request_id,
+                        })),
                     }
                 });
             }
@@ -1235,24 +1278,18 @@ async fn async_worker(mut rx: mpsc::UnboundedReceiver<AsyncTask>, ctx: Arc<AppCo
                 });
             }
             AsyncTask::Search(q) => {
-                tokio::spawn(async move {
+                search = Some(tokio::spawn(async move {
                     match c.api.search(&q).await {
-                        Ok(results) => (c.emit_js)(json!({
-                            "event": "search_results",
-                            "results": results
-                        })),
-                        Err(e) => (c.emit_js)(json!({ "event": "toast", "message": e })),
+                        Ok(results) => c.emit_js(LibraryEvent::SearchResults { query: q, results }),
+                        Err(e) => c.emit_js(json!({ "event": "toast", "message": e })),
                     }
-                });
+                }));
             }
             AsyncTask::OpenPlaylist { uid, kind } => {
                 tokio::spawn(async move {
                     match c.api.fetch_playlist_detail(&uid, &kind).await {
-                        Ok(detail) => (c.emit_js)(json!({
-                            "event": "playlist_detail",
-                            "detail": detail
-                        })),
-                        Err(e) => (c.emit_js)(json!({ "event": "toast", "message": e })),
+                        Ok(detail) => c.emit_js(LibraryEvent::PlaylistDetail { detail }),
+                        Err(e) => c.emit_js(json!({ "event": "toast", "message": e })),
                     }
                 });
             }
@@ -1273,18 +1310,15 @@ async fn async_worker(mut rx: mpsc::UnboundedReceiver<AsyncTask>, ctx: Arc<AppCo
                     {
                         Ok(pl) => {
                             if let Ok(pls) = c.api.fetch_playlists().await {
-                                (c.emit_js)(json!({ "event": "playlists", "items": pls }));
+                                c.emit_js(LibraryEvent::Playlists { items: pls });
                             }
                             if let Ok(detail) = c.api.fetch_playlist_detail(&pl.uid, &pl.kind).await
                             {
-                                (c.emit_js)(json!({
-                                    "event": "playlist_detail",
-                                    "detail": detail
-                                }));
+                                c.emit_js(LibraryEvent::PlaylistDetail { detail });
                             }
-                            (c.emit_js)(json!({ "event": "toast", "message": "Плейлист создан" }));
+                            c.emit_js(json!({ "event": "toast", "message": "Плейлист создан" }));
                         }
-                        Err(e) => (c.emit_js)(json!({ "event": "toast", "message": e })),
+                        Err(e) => c.emit_js(json!({ "event": "toast", "message": e })),
                     }
                 });
             }
@@ -1302,15 +1336,12 @@ async fn async_worker(mut rx: mpsc::UnboundedReceiver<AsyncTask>, ctx: Arc<AppCo
                     {
                         Ok(detail) => {
                             if let Ok(pls) = c.api.fetch_playlists().await {
-                                (c.emit_js)(json!({ "event": "playlists", "items": pls }));
+                                c.emit_js(LibraryEvent::Playlists { items: pls });
                             }
-                            (c.emit_js)(json!({
-                                "event": "playlist_detail",
-                                "detail": detail
-                            }));
-                            (c.emit_js)(json!({ "event": "toast", "message": "Плейлист обновлён" }));
+                            c.emit_js(LibraryEvent::PlaylistDetail { detail });
+                            c.emit_js(json!({ "event": "toast", "message": "Плейлист обновлён" }));
                         }
-                        Err(e) => (c.emit_js)(json!({ "event": "toast", "message": e })),
+                        Err(e) => c.emit_js(json!({ "event": "toast", "message": e })),
                     }
                 });
             }
@@ -1319,12 +1350,12 @@ async fn async_worker(mut rx: mpsc::UnboundedReceiver<AsyncTask>, ctx: Arc<AppCo
                     match c.api.delete_playlist(&kind).await {
                         Ok(()) => {
                             if let Ok(pls) = c.api.fetch_playlists().await {
-                                (c.emit_js)(json!({ "event": "playlists", "items": pls }));
+                                c.emit_js(LibraryEvent::Playlists { items: pls });
                             }
-                            (c.emit_js)(json!({ "event": "playlist_deleted", "kind": kind }));
-                            (c.emit_js)(json!({ "event": "toast", "message": "Плейлист удалён" }));
+                            c.emit_js(json!({ "event": "playlist_deleted", "kind": kind }));
+                            c.emit_js(json!({ "event": "toast", "message": "Плейлист удалён" }));
                         }
-                        Err(e) => (c.emit_js)(json!({ "event": "toast", "message": e })),
+                        Err(e) => c.emit_js(json!({ "event": "toast", "message": e })),
                     }
                 });
             }
@@ -1341,14 +1372,14 @@ async fn async_worker(mut rx: mpsc::UnboundedReceiver<AsyncTask>, ctx: Arc<AppCo
                     {
                         Ok(detail) => {
                             if let Ok(pls) = c.api.fetch_playlists().await {
-                                (c.emit_js)(json!({ "event": "playlists", "items": pls }));
+                                c.emit_js(LibraryEvent::Playlists { items: pls });
                             }
-                            (c.emit_js)(json!({
+                            c.emit_js(json!({
                                 "event": "toast",
                                 "message": format!("Добавлено в «{}»", detail.title)
                             }));
                         }
-                        Err(e) => (c.emit_js)(json!({ "event": "toast", "message": e })),
+                        Err(e) => c.emit_js(json!({ "event": "toast", "message": e })),
                     }
                 });
             }
@@ -1366,63 +1397,64 @@ async fn async_worker(mut rx: mpsc::UnboundedReceiver<AsyncTask>, ctx: Arc<AppCo
                     {
                         Ok(detail) => {
                             if let Ok(pls) = c.api.fetch_playlists().await {
-                                (c.emit_js)(json!({ "event": "playlists", "items": pls }));
+                                c.emit_js(LibraryEvent::Playlists { items: pls });
                             }
-                            (c.emit_js)(json!({
-                                "event": "playlist_detail",
-                                "detail": detail
-                            }));
-                            (c.emit_js)(json!({ "event": "toast", "message": "Трек убран из плейлиста" }));
+                            c.emit_js(LibraryEvent::PlaylistDetail { detail });
+                            c.emit_js(json!({ "event": "toast", "message": "Трек убран из плейлиста" }));
                         }
-                        Err(e) => (c.emit_js)(json!({ "event": "toast", "message": e })),
+                        Err(e) => c.emit_js(json!({ "event": "toast", "message": e })),
                     }
                 });
             }
             AsyncTask::OpenAlbum(id) => {
                 tokio::spawn(async move {
                     match c.api.fetch_album(&id).await {
-                        Ok(detail) => (c.emit_js)(json!({
-                            "event": "album_detail",
-                            "detail": detail
-                        })),
-                        Err(e) => (c.emit_js)(json!({ "event": "toast", "message": e })),
+                        Ok(detail) => c.emit_js(LibraryEvent::AlbumDetail { detail }),
+                        Err(e) => c.emit_js(json!({ "event": "toast", "message": e })),
                     }
                 });
             }
             AsyncTask::OpenArtist(id) => {
                 tokio::spawn(async move {
                     match c.api.fetch_artist(&id).await {
-                        Ok(detail) => (c.emit_js)(json!({
-                            "event": "artist_detail",
-                            "detail": detail
-                        })),
-                        Err(e) => (c.emit_js)(json!({ "event": "toast", "message": e })),
+                        Ok(detail) => c.emit_js(LibraryEvent::ArtistDetail { detail }),
+                        Err(e) => c.emit_js(json!({ "event": "toast", "message": e })),
                     }
                 });
             }
             AsyncTask::ToggleLike { track_id, like } => {
                 tokio::spawn(async move {
                     match c.api.set_track_like(&track_id, like).await {
-                        Ok(liked) => (c.emit_js)(json!({
+                        Ok(liked) => c.emit_js(json!({
                             "event": "like_updated",
                             "trackId": track_id,
                             "liked": liked
                         })),
-                        Err(e) => (c.emit_js)(json!({ "event": "toast", "message": e })),
+                        Err(e) => c.emit_js(json!({ "event": "toast", "message": e })),
                     }
                 });
             }
+            AsyncTask::CancelPlayback => {}
             AsyncTask::PlayTrack {
+                generation: gen,
                 track_id,
                 duration_ms,
             } => {
-                let gen = c.audio.next_generation();
+                if !c.audio.is_current(gen) {
+                    continue;
+                }
+                let pending = ProgressiveStream::new(None);
+                let stream = pending.clone();
                 let pref = c.storage.lock().unwrap().settings().quality;
-                tokio::spawn(async move {
-                    let info = match c.api.resolve_stream(&track_id, pref).await {
+                let handle = tokio::spawn(async move {
+                    let result = c.api.resolve_stream(&track_id, pref).await;
+                    if !c.audio.is_current(gen) {
+                        return;
+                    }
+                    let info = match result {
                         Ok(i) => i,
                         Err(e) => {
-                            (c.emit_js)(json!({
+                            c.emit_js(json!({
                                 "event": "audio_error",
                                 "trackId": track_id,
                                 "message": e
@@ -1431,7 +1463,7 @@ async fn async_worker(mut rx: mpsc::UnboundedReceiver<AsyncTask>, ctx: Arc<AppCo
                         }
                     };
 
-                    let stream = ProgressiveStream::new(info.content_length_hint);
+                    stream.set_total_len(info.content_length_hint);
                     c.audio.play_stream(
                         track_id.clone(),
                         info.codec_label,
@@ -1468,9 +1500,11 @@ async fn async_worker(mut rx: mpsc::UnboundedReceiver<AsyncTask>, ctx: Arc<AppCo
                                     scratch.clear();
                                     scratch.extend_from_slice(&chunk);
                                     cip.apply_keystream(&mut scratch);
-                                    stream.push_chunk(&scratch);
-                                } else {
-                                    stream.push_chunk(&chunk);
+                                    if !stream.push_chunk(&scratch) {
+                                        return;
+                                    }
+                                } else if !stream.push_chunk(&chunk) {
+                                    return;
                                 }
                             }
                             Ok(None) => {
@@ -1484,17 +1518,18 @@ async fn async_worker(mut rx: mpsc::UnboundedReceiver<AsyncTask>, ctx: Arc<AppCo
                         }
                     }
                 });
+                download = Some((handle, pending));
             }
             AsyncTask::LoadLyrics {
                 track_id,
                 duration_ms,
             } => {
-                tokio::spawn(async move {
+                lyrics = Some(tokio::spawn(async move {
                     match c.api.fetch_lyrics(&track_id, duration_ms).await {
-                        Ok(data) => (c.emit_js)(json!({ "event": "lyrics", "data": data })),
-                        Err(e) => (c.emit_js)(json!({ "event": "lyrics_error", "message": e })),
+                        Ok(data) => c.emit_js(json!({ "event": "lyrics", "trackId": track_id, "data": data })),
+                        Err(e) => c.emit_js(json!({ "event": "lyrics_error", "trackId": track_id, "message": e })),
                     }
-                });
+                }));
             }
         }
     }
@@ -1506,18 +1541,18 @@ async fn bootstrap_authenticated(c: &Arc<AppContext>) {
         Err(e) if e == "UNAUTHORIZED" => {
             c.storage.lock().unwrap().clear_token();
             c.api.set_token(None);
-            (c.emit_js)(json!({ "event": "init_auth_required" }));
+            c.emit_js(json!({ "event": "init_auth_required" }));
             return;
         }
         Err(e) => {
-            (c.emit_js)(json!({ "event": "init_auth_required" }));
-            (c.emit_js)(json!({ "event": "auth_error", "message": e }));
+            c.emit_js(json!({ "event": "init_auth_required" }));
+            c.emit_js(json!({ "event": "auth_error", "message": e }));
             return;
         }
     };
 
     let settings = c.storage.lock().unwrap().settings();
-    (c.emit_js)(json!({
+    c.emit_js(json!({
         "event": "ready",
         "user": profile,
         "settings": settings
@@ -1525,12 +1560,12 @@ async fn bootstrap_authenticated(c: &Arc<AppContext>) {
 
     let c1 = c.clone();
     tokio::spawn(async move {
-        let _ = c1.api.fetch_liked_ids().await;
+        let _ = c1.api.fetch_liked_ids(0).await;
         if let Ok(pls) = c1.api.fetch_playlists().await {
-            (c1.emit_js)(json!({ "event": "playlists", "items": pls }));
+            c1.emit_js(LibraryEvent::Playlists { items: pls });
         }
         if let Ok(ws) = c1.api.fetch_wave_settings().await {
-            (c1.emit_js)(json!({ "event": "wave_settings", "settings": ws }));
+            c1.emit_js(json!({ "event": "wave_settings", "settings": ws }));
         }
     });
 }
@@ -1673,4 +1708,29 @@ fn trim_process_tree_working_set() {
 #[cfg(not(windows))]
 fn current_process_memory_mb() -> f64 {
     0.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn library_event_keeps_ui_schema_and_escapes_text() {
+        let detail = models::PlaylistDetail {
+            uid: "1".into(),
+            kind: "2".into(),
+            title: "Тест \"playlist\"\n".into(),
+            description: None,
+            track_count: 0,
+            cover_url: None,
+            revision: 1,
+            visibility: "private".into(),
+            tracks: vec![],
+        };
+        let expected = json!({ "event": "playlist_detail", "detail": detail });
+        let script = ipc_script(LibraryEvent::PlaylistDetail { detail }).unwrap();
+        let body = script.strip_prefix("window.__volnaReceive&&window.__volnaReceive(")
+            .unwrap().strip_suffix(");").unwrap();
+        assert_eq!(serde_json::from_str::<Value>(body).unwrap(), expected);
+    }
 }

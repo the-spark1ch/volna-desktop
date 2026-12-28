@@ -1109,6 +1109,10 @@ body.window-hidden .status-dot {
   flex-direction: column;
 }
 
+[data-track-window] .track-row {
+  height: 52px;
+}
+
 .track-row {
   display: grid;
   grid-template-columns: 32px 40px 1fr 140px auto 46px;
@@ -1595,6 +1599,7 @@ body.eco-mode .wave-dock {
 }
 
 .queue-item {
+  height: 48px;
   display: flex;
   align-items: center;
   gap: 10px;

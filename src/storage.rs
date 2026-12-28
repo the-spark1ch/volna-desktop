@@ -117,7 +117,7 @@ fn dpapi_protect(data: &[u8]) -> Option<Vec<u8>> {
     };
 
     unsafe {
-        let mut input = CRYPT_INTEGER_BLOB {
+        let input = CRYPT_INTEGER_BLOB {
             cbData: data.len() as u32,
             pbData: data.as_ptr() as *mut u8,
         };
@@ -126,7 +126,7 @@ fn dpapi_protect(data: &[u8]) -> Option<Vec<u8>> {
             pbData: ptr::null_mut(),
         };
         let ok = CryptProtectData(
-            &mut input,
+            &input,
             ptr::null(),
             ptr::null_mut(),
             ptr::null_mut(),
@@ -152,7 +152,7 @@ fn dpapi_unprotect(data: &[u8]) -> Option<Vec<u8>> {
     };
 
     unsafe {
-        let mut input = CRYPT_INTEGER_BLOB {
+        let input = CRYPT_INTEGER_BLOB {
             cbData: data.len() as u32,
             pbData: data.as_ptr() as *mut u8,
         };
@@ -161,7 +161,7 @@ fn dpapi_unprotect(data: &[u8]) -> Option<Vec<u8>> {
             pbData: ptr::null_mut(),
         };
         let ok = CryptUnprotectData(
-            &mut input,
+            &input,
             ptr::null_mut(),
             ptr::null_mut(),
             ptr::null_mut(),

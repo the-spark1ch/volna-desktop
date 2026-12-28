@@ -154,46 +154,31 @@ pub struct LyricsData {
     pub writers: Vec<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum QualityPreference {
     Nq,
     Hq,
+    #[default]
     Lossless,
 }
 
-impl Default for QualityPreference {
-    fn default() -> Self {
-        Self::Lossless
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EqPreset {
+    #[default]
     Flat,
     Bass,
     Vocal,
 }
 
-impl Default for EqPreset {
-    fn default() -> Self {
-        Self::Flat
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum GlowSpeed {
     Slow,
+    #[default]
     Normal,
     Fast,
-}
-
-impl Default for GlowSpeed {
-    fn default() -> Self {
-        Self::Normal
-    }
 }
 
 fn default_volume() -> f32 {

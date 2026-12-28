@@ -60,7 +60,7 @@ impl YandexApi {
         *self.token.write().unwrap() = token;
         if self.token.read().unwrap().is_none() {
             *self.uid.write().unwrap() = None;
-            self.liked_ids.write().unwrap().clear();
+            *self.liked_ids.write().unwrap() = HashSet::new();
         }
     }
 
@@ -279,7 +279,7 @@ impl YandexApi {
         })
     }
 
-    pub async fn fetch_liked_ids(&self) -> Result<Vec<String>, String> {
+    pub async fn fetch_liked_ids(&self, limit: usize) -> Result<Vec<String>, String> {
         let uid = self.ensure_uid().await?;
         let v = self.get_json(&format!("/users/{uid}/likes/tracks")).await?;
         let list = v
@@ -288,13 +288,16 @@ impl YandexApi {
             .and_then(|l| l.get("tracks"))
             .and_then(|t| t.as_array());
 
-        let mut ids = Vec::new();
-        let mut set = HashSet::new();
+        let count = list.map_or(0, Vec::len);
+        let mut ids = Vec::with_capacity(limit.min(count));
+        let mut set = HashSet::with_capacity(count);
         if let Some(arr) = list {
             for item in arr {
                 if let Some(id) = value_to_id(item.get("id")) {
-                    set.insert(id.clone());
-                    ids.push(id);
+                    if ids.len() < limit {
+                        ids.push(id.clone());
+                    }
+                    set.insert(id);
                 }
             }
         }
@@ -303,9 +306,8 @@ impl YandexApi {
     }
 
     pub async fn fetch_liked_tracks(&self, limit: usize) -> Result<Vec<Track>, String> {
-        let ids = self.fetch_liked_ids().await?;
-        let take = ids.into_iter().take(limit).collect::<Vec<_>>();
-        self.fetch_tracks_by_ids(&take).await
+        let ids = self.fetch_liked_ids(limit).await?;
+        self.fetch_tracks_by_ids(&ids).await
     }
 
     pub async fn fetch_tracks_by_ids(&self, ids: &[String]) -> Result<Vec<Track>, String> {
@@ -313,12 +315,12 @@ impl YandexApi {
             return Ok(Vec::new());
         }
         let mut out = Vec::with_capacity(ids.len());
-        let likes = self.liked_ids.read().unwrap().clone();
         for chunk in ids.chunks(120) {
             let joined = chunk.join(",");
             let v = self
                 .post_form("/tracks", &[("track-ids", joined.as_str())])
                 .await?;
+            let likes = self.liked_ids.read().unwrap();
             if let Some(arr) = v.get("result").and_then(|r| r.as_array()) {
                 for raw in arr {
                     if let Some(t) = parse_track(raw, &likes) {
@@ -377,7 +379,7 @@ impl YandexApi {
             .await?;
         let res = v.get("result").ok_or("Плейлист не найден")?;
         let brief = parse_playlist_brief(res).ok_or("Некорректный плейлист")?;
-        let likes = self.liked_ids.read().unwrap().clone();
+        let likes = self.liked_ids.read().unwrap();
         let mut tracks = Vec::new();
         if let Some(arr) = res.get("tracks").and_then(|t| t.as_array()) {
             for item in arr {
@@ -625,7 +627,7 @@ impl YandexApi {
             .and_then(|x| x.as_str())
             .unwrap_or("")
             .to_string();
-        let likes = self.liked_ids.read().unwrap().clone();
+        let likes = self.liked_ids.read().unwrap();
         let mut tracks = Vec::new();
         if let Some(seq) = res.get("sequence").and_then(|x| x.as_array()) {
             for item in seq {
@@ -675,7 +677,7 @@ impl YandexApi {
             .get_json(&format!("/search?text={q}&page=0&type=all&nocorrect=false"))
             .await?;
         let res = v.get("result").ok_or("Пустой результат поиска")?;
-        let likes = self.liked_ids.read().unwrap().clone();
+        let likes = self.liked_ids.read().unwrap();
 
         let mut tracks = Vec::new();
         if let Some(arr) = res
@@ -743,7 +745,7 @@ impl YandexApi {
             .get_json(&format!("/albums/{album_id}/with-tracks"))
             .await?;
         let res = v.get("result").ok_or("Альбом не найден")?;
-        let likes = self.liked_ids.read().unwrap().clone();
+        let likes = self.liked_ids.read().unwrap();
         let artists = res
             .get("artists")
             .and_then(|a| a.as_array())
@@ -781,7 +783,7 @@ impl YandexApi {
             .await?;
         let res = v.get("result").ok_or("Исполнитель не найден")?;
         let art = res.get("artist").ok_or("Нет данных исполнителя")?;
-        let likes = self.liked_ids.read().unwrap().clone();
+        let likes = self.liked_ids.read().unwrap();
 
         let popular_tracks = res
             .get("popularTracks")
@@ -1274,6 +1276,7 @@ fn parse_lrc(raw: &str) -> Vec<LyricLine> {
             });
         }
     }
+    out.sort_by_key(|line| line.time_ms);
     out
 }
 
@@ -1290,7 +1293,21 @@ fn parse_lrc_time(tag: &str) -> Option<u64> {
         0 => 0,
         1 => frac_str.parse::<u64>().ok()? * 100,
         2 => frac_str.parse::<u64>().ok()? * 10,
-        _ => frac_str[..3].parse::<u64>().ok()?,
+        _ => frac_str.get(..3)?.parse::<u64>().ok()?,
     };
-    Some(mins * 60_000 + secs * 1000 + frac_ms)
+    mins.checked_mul(60_000)?.checked_add(secs.checked_mul(1000)?)?.checked_add(frac_ms)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lyric_timestamps_are_sorted_and_invalid_tags_are_safe() {
+        let lines = parse_lrc("[00:02.03]second\n[00:01.5]first");
+        assert_eq!(lines[0].time_ms, 1500);
+        assert_eq!(lines[1].time_ms, 2030);
+        assert_eq!(parse_lrc_time("00:01.яя"), None);
+        assert_eq!(parse_lrc_time("18446744073709551615:12"), None);
+    }
 }
