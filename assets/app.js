@@ -13,6 +13,7 @@
   const SVG_HEART = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/></svg>';
   const SVG_NOTE = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>';
   const SVG_PLAY = '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M7.5 5.6v12.8c0 .8.9 1.3 1.6.8l10.2-6.4a1 1 0 0 0 0-1.7L9.1 4.8c-.7-.5-1.6 0-1.6.8Z"/></svg>';
+  const SVG_PAUSE = '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="6.5" y="5" width="4" height="14" rx="1.2"/><rect x="13.5" y="5" width="4" height="14" rx="1.2"/></svg>';
   const SVG_PLUS = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>';
   const SVG_X = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>';
   const SVG_EDIT = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>';
@@ -34,9 +35,11 @@
     searchResults: null,
     detailTracks: [],
     detailSource: null,
+    detailContextKey: null,
     queue: [],
     queueIndex: -1,
     queueSource: 'list',
+    queueContextKey: null,
     waveBatchId: '',
     waveSettings: { moodEnergy: 'all', diversity: 'default', language: 'any' },
     currentTrack: null,
@@ -198,6 +201,8 @@
     if (viewName !== 'detail' && leavingView === 'detail') {
       activeTracksViewMap.delete('detail');
       $('detail-content').innerHTML = '';
+      state.detailSource = null;
+      state.detailContextKey = null;
     }
     syncEnergyEnabled();
   }
@@ -543,6 +548,31 @@
     dom.timeDur.textContent = fmtTime(state.durationMs);
   }
 
+  function contextForList(listKey) {
+    if (listKey === 'detail') return state.detailContextKey;
+    if (listKey === 'likes') return 'likes';
+    if (listKey === 'search') return 'search';
+    return null;
+  }
+
+  function isContextPlaying(contextKey) {
+    return !!(contextKey && state.currentTrack && state.isPlaying && state.queueContextKey === contextKey);
+  }
+
+  function setPlayButtonState(btn, playing) {
+    if (!btn) return;
+    const next = playing ? '1' : '0';
+    if (btn.dataset.playing === next) return;
+    btn.dataset.playing = next;
+    btn.innerHTML = playing ? `${SVG_PAUSE}<span>Пауза</span>` : `${SVG_PLAY}<span>Слушать</span>`;
+    btn.setAttribute('aria-label', playing ? 'Пауза' : 'Слушать');
+  }
+
+  function updateContextPlayButtons() {
+    setPlayButtonState($('btn-detail-play'), isContextPlaying(state.detailContextKey));
+    setPlayButtonState($('btn-likes-play'), isContextPlaying('likes'));
+  }
+
   function updatePlayerUI() {
     const t = state.currentTrack;
     if (t) {
@@ -565,6 +595,7 @@
 
     document.querySelectorAll('.icon-play').forEach((el) => el.classList.toggle('hidden', state.isPlaying));
     document.querySelectorAll('.icon-pause').forEach((el) => el.classList.toggle('hidden', !state.isPlaying));
+    updateContextPlayButtons();
 
     if (dom.waveStage) dom.waveStage.classList.toggle('paused', !state.isPlaying);
 
@@ -598,11 +629,12 @@
     });
   }
 
-  function playTrackFromList(tracks, idx, source = 'list') {
+  function playTrackFromList(tracks, idx, source = 'list', contextKey = null) {
     if (!tracks || !tracks.length || idx < 0 || idx >= tracks.length) return;
     state.queue = tracks.slice();
     state.queueIndex = idx;
     state.queueSource = source;
+    state.queueContextKey = contextKey;
     playCurrentQueueItem();
   }
 
@@ -1114,6 +1146,7 @@
         const d = msg.detail;
         state.detailTracks = d.tracks || [];
         state.detailSource = d;
+        state.detailContextKey = `playlist:${d.uid}:${d.kind}`;
         const isOwner = !!(state.user && String(d.uid) === String(state.user.uid) && String(d.kind) !== '3');
         const visLabel = d.visibility === 'public' ? 'Публичный' : 'Приватный';
         const ownerBtns = isOwner
@@ -1138,11 +1171,13 @@
           <div class="track-list">${renderTrackRows(d.tracks, 'detail', d.tracks.length, isOwner ? d.kind : null)}</div>
         `;
         switchView('detail', d.title);
+        updateContextPlayButtons();
         break;
       }
 
       case 'playlist_deleted':
         state.detailSource = null;
+        state.detailContextKey = null;
         state.detailTracks = [];
         switchView('collection');
         break;
@@ -1150,6 +1185,8 @@
       case 'album_detail': {
         const d = msg.detail;
         state.detailTracks = d.tracks || [];
+        state.detailSource = null;
+        state.detailContextKey = `album:${d.id}`;
         $('detail-content').innerHTML = `
           <div class="detail-hero">
             <div class="detail-cover">${d.coverUrl ? `<img src="${coverProxy(d.coverUrl)}" alt="">` : SVG_NOTE}</div>
@@ -1165,12 +1202,15 @@
           <div class="track-list">${renderTrackRows(d.tracks, 'detail')}</div>
         `;
         switchView('detail', d.title);
+        updateContextPlayButtons();
         break;
       }
 
       case 'artist_detail': {
         const d = msg.detail;
         state.detailTracks = d.popularTracks || [];
+        state.detailSource = null;
+        state.detailContextKey = `artist:${d.id}`;
         const albumsHtml = d.albums && d.albums.length
           ? `<div class="search-section" style="margin-top:28px"><div class="section-title">Альбомы</div><div class="card-grid">${d.albums
               .map(
@@ -1199,6 +1239,7 @@
           ${albumsHtml}
         `;
         switchView('detail', d.name);
+        updateContextPlayButtons();
         break;
       }
 
@@ -1285,12 +1326,16 @@
       case 'logged_out':
         state.user = null;
         state.currentTrack = null;
+        state.detailSource = null;
+        state.detailContextKey = null;
+        state.queueContextKey = null;
         lastPlayerCoverKey = null;
         lastActiveLyricEl = null;
         state.isPlaying = false;
         state.queue = [];
         state.likedTracks = [];
         state.playlists = [];
+        updateContextPlayButtons();
         syncTrayState();
         $('app-shell').classList.add('hidden');
         $('auth-screen').classList.remove('hidden');
@@ -1446,13 +1491,17 @@
       renderLikes();
     });
     $('btn-likes-play').addEventListener('click', () => {
-      if (state.likedTracks.length) playTrackFromList(state.likedTracks, 0, 'list');
+      if (state.currentTrack && state.queueContextKey === 'likes') {
+        togglePlayPause();
+      } else if (state.likedTracks.length) {
+        playTrackFromList(state.likedTracks, 0, 'list', 'likes');
+      }
     });
     $('btn-likes-shuffle').addEventListener('click', () => {
       if (!state.likedTracks.length) return;
       state.shuffle = true;
       $('btn-shuffle').classList.add('active');
-      playTrackFromList(state.likedTracks, Math.floor(Math.random() * state.likedTracks.length), 'list');
+      playTrackFromList(state.likedTracks, Math.floor(Math.random() * state.likedTracks.length), 'list', 'likes');
     });
 
     document.querySelectorAll('#collection-tabs .tab').forEach((btn) => {
@@ -1514,15 +1563,19 @@
         return;
       }
       const playDetail = e.target.closest('#btn-detail-play');
-      if (playDetail && state.detailTracks.length) {
-        playTrackFromList(state.detailTracks, 0, 'list');
+      if (playDetail) {
+        if (state.detailContextKey && state.currentTrack && state.queueContextKey === state.detailContextKey) {
+          togglePlayPause();
+        } else if (state.detailTracks.length) {
+          playTrackFromList(state.detailTracks, 0, 'list', state.detailContextKey);
+        }
         return;
       }
       const trackRow = e.target.closest('.track-row');
       if (trackRow) {
         const list = activeTracksViewMap.get(trackRow.dataset.list);
         const idx = Number(trackRow.dataset.idx);
-        if (list) playTrackFromList(list, idx, 'list');
+        if (list) playTrackFromList(list, idx, 'list', contextForList(trackRow.dataset.list));
         return;
       }
       const plCard = e.target.closest('[data-open-playlist]');
