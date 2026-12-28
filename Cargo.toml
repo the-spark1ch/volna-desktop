@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 authors = ["Volna"]
 description = "Ultra-lightweight Yandex Music desktop client"
+license = "MIT"
 
 [dependencies]
 wry = "0.53"
