@@ -20,6 +20,13 @@ pub struct CoverCache {
     http: reqwest::Client,
 }
 
+fn is_allowed_cover_url(url: &str) -> bool {
+    url.starts_with("https://music-avatars.music.yandex.net/")
+        || url.starts_with("https://avatars.yandex.net/")
+        || url.starts_with("https://avatars.mds.yandex.net/")
+        || url.starts_with("https://music-covers")
+}
+
 fn static_mime(raw: &str) -> &'static str {
     let base = raw.split(';').next().unwrap_or("").trim();
     if base.eq_ignore_ascii_case("image/png") {
@@ -96,10 +103,7 @@ impl CoverCache {
     }
 
     pub async fn get_or_fetch(&self, url: &str) -> Option<Cover> {
-        if !url.starts_with("https://avatars.yandex.net/")
-            && !url.starts_with("https://avatars.mds.yandex.net/")
-            && !url.starts_with("https://music-covers")
-        {
+        if !is_allowed_cover_url(url) {
             return None;
         }
 
@@ -165,6 +169,22 @@ impl CoverCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn music_avatars_requires_exact_https_host() {
+        assert!(is_allowed_cover_url(
+            "https://music-avatars.music.yandex.net/get-music-content/108289/08dee433.a.9967-3/100x100"
+        ));
+        assert!(is_allowed_cover_url(
+            "https://music-avatars.music.yandex.net/get-music-user-playlist/11407514/103372440.2131.72334/200x200?1737712772334"
+        ));
+        assert!(!is_allowed_cover_url(
+            "http://music-avatars.music.yandex.net/cover"
+        ));
+        assert!(!is_allowed_cover_url(
+            "https://music-avatars.music.yandex.net.example.org/cover"
+        ));
+    }
 
     #[test]
     fn full_cache_keeps_recent_entries_until_next_insert() {

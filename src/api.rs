@@ -1114,26 +1114,14 @@ fn format_cover_uri(uri: &str, size: u32) -> String {
 }
 
 fn extract_cover_url(val: &Value, size: u32) -> Option<String> {
-    if let Some(u) = val.get("coverUri").and_then(|x| x.as_str()) {
-        return Some(format_cover_uri(u, size));
-    }
-    if let Some(u) = val.get("ogImage").and_then(|x| x.as_str()) {
-        return Some(format_cover_uri(u, size));
-    }
-    if let Some(cover) = val.get("cover") {
-        if let Some(u) = cover.get("uri").and_then(|x| x.as_str()) {
-            return Some(format_cover_uri(u, size));
-        }
-        if let Some(u) = cover
-            .get("itemsUri")
-            .and_then(|a| a.as_array())
-            .and_then(|a| a.first())
-            .and_then(|x| x.as_str())
-        {
-            return Some(format_cover_uri(u, size));
-        }
-    }
-    None
+    let cover = &val["cover"];
+    [&val["coverUri"], &val["ogImage"], &cover["uri"]]
+        .into_iter()
+        .chain(cover["itemsUri"].as_array().into_iter().flatten())
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .find(|uri| !uri.is_empty())
+        .map(|uri| format_cover_uri(uri, size))
 }
 
 fn parse_artist_brief(v: &Value) -> Option<ArtistBrief> {
@@ -1301,6 +1289,21 @@ fn parse_lrc_time(tag: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_cover_fields_allow_fallbacks() {
+        let artist = serde_json::json!({"ogImage": "", "cover": null});
+        assert_eq!(extract_cover_url(&artist, 200), None);
+
+        let playlist = serde_json::json!({
+            "coverUri": " ", "ogImage": "",
+            "cover": {"itemsUri": ["", "music-avatars.music.yandex.net/cover/%%?123"]}
+        });
+        assert_eq!(
+            extract_cover_url(&playlist, 200).as_deref(),
+            Some("https://music-avatars.music.yandex.net/cover/200x200?123")
+        );
+    }
 
     #[test]
     fn lyric_timestamps_are_sorted_and_invalid_tags_are_safe() {
